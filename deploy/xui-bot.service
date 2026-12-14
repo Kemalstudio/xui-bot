@@ -1,0 +1,22 @@
+[Unit]
+Description=Telegram bot for 3x-ui panel
+After=network-online.target x-ui.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=xuibot
+WorkingDirectory=/opt/xui-bot
+ExecStart=/opt/xui-bot/.venv/bin/python main.py
+Restart=always
+RestartSec=5
+
+# Hardening
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadOnlyPaths=/opt/xui-bot
+
+[Install]
+WantedBy=multi-user.target

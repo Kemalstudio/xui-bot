@@ -1,0 +1,468 @@
+"""Меню, карточка клиента и действия с ним."""
+import html
+import logging
+import math
+import time
+import uuid
+from datetime import datetime
+
+from aiogram import F, Router
+from aiogram.exceptions import TelegramBadRequest
+from aiogram.filters import CommandStart, StateFilter
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
+from aiogram.types import BufferedInputFile, CallbackQuery, InlineKeyboardMarkup, Message
+from aiogram.types import InlineKeyboardButton as B
+
+from . import iplimit
+from . import keyboards as K
+from .config import Config
+from .limits import DAY_MS, LimitError, parse_change, set_expiry, set_traffic, shift_expiry, shift_traffic
+from .links import qr_png, vless_link
+from .xui import XUI, XUIError
+
+log = logging.getLogger(__name__)
+router = Router()
+
+MENU_TEXT = "🛡 <b>Панель 3x-ui</b>\nВыбери действие:"
+
+
+class Change(StatesGroup):
+    """Ждём от админа своё число для клиента rid."""
+    days = State()
+    gb = State()
+
+
+# ---------- утилиты ----------
+
+def fmt_bytes(n: int | float) -> str:
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if n < 1024:
+            return f"{n:.1f} {unit}"
+        n /= 1024
+    return f"{n:.1f} PB"
+
+
+def fmt_expiry(ms: int) -> str:
+    if not ms:
+        return "♾ бессрочно"
+    if ms < 0:
+        return f"{abs(ms) // DAY_MS} дн. с первого подключения"
+    left = (ms - time.time() * 1000) / DAY_MS
+    date = datetime.fromtimestamp(ms / 1000).strftime("%d.%m.%Y")
+    return f"{date} (истёк)" if left < 0 else f"{date} (осталось {math.ceil(left)} дн.)"
+
+
+async def edit(cb: CallbackQuery, text: str, markup=None) -> None:
+    try:
+        await cb.message.edit_text(text, reply_markup=markup, disable_web_page_preview=True)
+    except TelegramBadRequest as e:
+        if "not modified" not in str(e):
+            # сообщение могло быть фото (QR) — тогда шлём новое
+            await cb.message.answer(text, reply_markup=markup, disable_web_page_preview=True)
+    await cb.answer()
+
+
+def rid_of(data: str) -> int:
+    return int(data.split(":")[1])
+
+
+async def client_links(xui: XUI, c: dict, cfg: Config) -> list[str]:
+    """vless-ссылки клиента по всем его инбаундам, с публичным IP сервера."""
+    ids = set(c.get("inboundIds") or [])
+    client = {"id": c.get("uuid", ""), "flow": c.get("flow", ""), "email": c.get("email", "")}
+    links = []
+    for ib in await xui.inbounds():
+        if ib.get("id") in ids:
+            link = vless_link(ib, client, cfg.server_host)
+            if link:
+                links.append(link)
+    return links
+
+
+async def send_link(target: Message, xui: XUI, c: dict, cfg: Config, title: str, with_qr: bool) -> None:
+    links = await client_links(xui, c, cfg)
+    if not links:
+        await target.answer("Для этого протокола бот ссылку не собирает — возьми её в панели.")
+        return
+    text = title + "".join(f"\n\n<code>{html.escape(link)}</code>" for link in links)
+    if cfg.sub_url and c.get("subId"):
+        text += f"\n\n📥 Подписка для Happ (видно ГБ и срок):\n<code>{cfg.sub_url}/{c['subId']}</code>"
+    if with_qr:
+        await target.answer_photo(BufferedInputFile(qr_png(links[0]), "qr.png"), caption=text[:1024])
+    else:
+        await target.answer(text, disable_web_page_preview=True)
+
+
+# ---------- главное меню ----------
+
+@router.message(CommandStart())
+async def start(msg: Message, state: FSMContext) -> None:
+    await state.clear()
+    await msg.answer(MENU_TEXT, reply_markup=K.main_menu())
+
+
+@router.callback_query(F.data == "menu")
+async def menu(cb: CallbackQuery, state: FSMContext) -> None:
+    await state.clear()
+    await edit(cb, MENU_TEXT, K.main_menu())
+
+
+# ---------- кто онлайн ----------
+
+@router.callback_query(F.data == "online")
+async def online(cb: CallbackQuery, xui: XUI) -> None:
+    emails = await xui.onlines()
+    if emails:
+        lines = "\n".join(f"🟢 {html.escape(e)}" for e in emails)
+        text = f"👥 <b>Сейчас онлайн: {len(emails)}</b>\n\n{lines}"
+    else:
+        text = "👥 Сейчас никто не подключён"
+    await edit(cb, text, K.kb([B(text="🔄 Обновить", callback_data="online")], K.back()))
+
+
+# ---------- список и карточка ----------
+
+@router.callback_query(F.data == "clients")
+async def clients(cb: CallbackQuery, xui: XUI) -> None:
+    online_set = set(await xui.onlines())
+    rows = []
+    for c in await xui.clients():
+        dot = "🟢" if c.get("email") in online_set else ("⚪️" if c.get("enable", True) else "🔴")
+        rows.append([B(text=f"{dot} {c.get('email')}"[:60], callback_data=f"c:{c['id']}")])
+    rows.append([B(text="➕ Создать клиента", callback_data="nc:start")])
+    rows.append(K.back())
+    text = ("📋 <b>Клиенты</b>\n🟢 онлайн · ⚪️ офлайн · 🔴 выключен"
+            if len(rows) > 2 else "Клиентов пока нет")
+    await edit(cb, text, K.kb(*rows))
+
+
+@router.callback_query(F.data.startswith("c:"))
+async def client_card(cb: CallbackQuery, xui: XUI, state: FSMContext) -> None:
+    await state.clear()
+    await render_card(cb, xui, rid_of(cb.data))
+
+
+async def card(xui: XUI, rid: int, note: str = "") -> tuple[str, InlineKeyboardMarkup]:
+    c = await xui.client(rid)
+    t = c.get("traffic") or {}
+    used = t.get("up", 0) + t.get("down", 0)
+    total = c.get("totalGB", 0)
+    is_online = c["email"] in set(await xui.onlines())
+    text = (
+        (f"{note}\n\n" if note else "")
+        + f"👤 <b>{html.escape(c['email'])}</b>\n"
+        f"Статус: {'🟢 онлайн' if is_online else '⚪️ офлайн'} · "
+        f"{'включён' if c.get('enable', True) else '🔴 выключен'}\n"
+        f"UUID: <code>{c.get('uuid', '—')}</code>\n"
+        f"Трафик: {fmt_bytes(used)} / {fmt_bytes(total) if total else '♾'}"
+        f"  (⬆️ {fmt_bytes(t.get('up', 0))} ⬇️ {fmt_bytes(t.get('down', 0))})\n"
+        f"Срок: {fmt_expiry(c.get('expiryTime', 0))}\n"
+        f"Устройств: {c.get('limitIp') or '♾'}"
+    )
+    return text, K.client_menu(rid, c.get("enable", True))
+
+
+async def render_card(cb: CallbackQuery, xui: XUI, rid: int, note: str = "") -> None:
+    text, markup = await card(xui, rid, note)
+    await edit(cb, text, markup)
+
+
+# ---------- ссылка / QR / Happ ----------
+
+@router.callback_query(F.data.startswith("link:"))
+async def link(cb: CallbackQuery, xui: XUI, cfg: Config) -> None:
+    c = await xui.client(rid_of(cb.data))
+    await send_link(cb.message, xui, c, cfg, f"🔗 <b>{html.escape(c['email'])}</b> (нажми, чтобы скопировать)", False)
+    await cb.answer()
+
+
+@router.callback_query(F.data.startswith("qr:"))
+async def qr(cb: CallbackQuery, xui: XUI, cfg: Config) -> None:
+    c = await xui.client(rid_of(cb.data))
+    await send_link(cb.message, xui, c, cfg, f"📷 <b>{html.escape(c['email'])}</b>", True)
+    await cb.answer()
+
+
+@router.callback_query(F.data.startswith("happ:"))
+async def happ(cb: CallbackQuery, xui: XUI) -> None:
+    rid = rid_of(cb.data)
+    c = await xui.client(rid)
+    link_ = await xui.happ_link(rid)
+    await cb.message.answer(
+        f"🔐 <b>Happ-ссылка для {html.escape(c['email'])}</b>\n"
+        f"Ключ внутри не виден.\n\n<code>{html.escape(link_)}</code>"
+    )
+    await cb.answer()
+
+
+# ---------- срок ----------
+
+async def apply_term(xui: XUI, rid: int, sign: str, n: int) -> str:
+    """sign «+»/«-» — сдвинуть срок на n дней, «» — поставить ровно n дней. Возвращает итог."""
+    c = await xui.client(rid)
+    cur, now = c.get("expiryTime", 0), int(time.time() * 1000)
+    try:
+        if sign:
+            new = shift_expiry(cur, n if sign == "+" else -n, now)
+        else:
+            new = set_expiry(cur, n, now)
+    except LimitError as e:
+        return f"⚠️ {e}"
+    fields = {"expiryTime": new}
+    if sign == "+" or (cur > 0 and new > cur):
+        fields["enable"] = True  # продлили истёкшего — включаем обратно
+    await xui.update_client(c["email"], fields)
+    log.info("Срок %s: %s → %s", c["email"], cur, new)
+    if not sign:
+        return f"✅ Установлен срок {n} дн."
+    return f"✅ Продлено на {n} дн." if sign == "+" else f"✅ Сокращено на {n} дн."
+
+
+@router.callback_query(F.data.startswith("ext:"))
+async def extend_ask(cb: CallbackQuery, xui: XUI, state: FSMContext) -> None:
+    await state.clear()
+    rid = rid_of(cb.data)
+    c = await xui.client(rid)
+    await edit(cb, f"⏳ Срок <b>{html.escape(c['email'])}</b>\n"
+                   f"Сейчас: {fmt_expiry(c.get('expiryTime', 0))}\n\nПродлить или сократить:", K.term_menu(rid))
+
+
+@router.callback_query(F.data.startswith("ext!:"))
+async def extend_do(cb: CallbackQuery, xui: XUI) -> None:
+    _, rid, days = cb.data.split(":")
+    rid, days = int(rid), int(days)
+    note = await apply_term(xui, rid, "+" if days > 0 else "-", abs(days))
+    await render_card(cb, xui, rid, note)
+
+
+@router.callback_query(F.data.startswith("extc:"))
+async def extend_custom(cb: CallbackQuery, state: FSMContext) -> None:
+    rid = rid_of(cb.data)
+    await state.set_state(Change.days)
+    await state.update_data(rid=rid)
+    await edit(cb, "✏️ Напиши число дней:\n<code>-7</code> — сократить на 7\n<code>+10</code> — продлить на 10\n"
+                   "<code>30</code> — поставить ровно 30 дней от сегодня", K.kb(K.back(f"c:{rid}", "❌ Отмена")))
+
+
+# ---------- трафик ----------
+
+async def apply_traffic(xui: XUI, rid: int, sign: str, n: int) -> str:
+    """sign «+»/«-» — изменить лимит на n ГБ, «» — поставить ровно n ГБ. Возвращает итог."""
+    c = await xui.client(rid)
+    total = c.get("totalGB", 0)
+    try:
+        if sign:
+            new = shift_traffic(total, n if sign == "+" else -n)
+        else:
+            new = set_traffic(n)
+    except LimitError as e:
+        return f"⚠️ {e}"
+    fields = {"totalGB": new}
+    if total and new > total:
+        fields["enable"] = True  # добавили тому, у кого трафик кончился, — включаем обратно
+    await xui.update_client(c["email"], fields)
+    log.info("Трафик %s: %s → %s", c["email"], total, new)
+    note = f"✅ Лимит: {fmt_bytes(total) if total else '♾'} → {fmt_bytes(new)}"
+    t = c.get("traffic") or {}
+    used = t.get("up", 0) + t.get("down", 0)
+    if used >= new:
+        note += f"\n⚠️ Уже израсходовано {fmt_bytes(used)}, это не меньше лимита: панель отключит клиента"
+    return note
+
+
+@router.callback_query(F.data.startswith("add:"))
+async def traffic_ask(cb: CallbackQuery, xui: XUI, state: FSMContext) -> None:
+    await state.clear()
+    rid = rid_of(cb.data)
+    c = await xui.client(rid)
+    total = c.get("totalGB", 0)
+    t = c.get("traffic") or {}
+    await edit(cb, f"📦 Трафик <b>{html.escape(c['email'])}</b>\n"
+                   f"Лимит сейчас: {fmt_bytes(total) if total else '♾'}\n"
+                   f"Израсходовано: {fmt_bytes(t.get('up', 0) + t.get('down', 0))}\n\n"
+                   "Добавить или убрать:", K.traffic_menu(rid))
+
+
+@router.callback_query(F.data.startswith("add!:"))
+async def traffic_do(cb: CallbackQuery, xui: XUI) -> None:
+    _, rid, gb = cb.data.split(":")
+    rid, gb = int(rid), int(gb)
+    note = await apply_traffic(xui, rid, "+" if gb > 0 else "-", abs(gb))
+    await render_card(cb, xui, rid, note)
+
+
+@router.callback_query(F.data.startswith("addc:"))
+async def traffic_custom(cb: CallbackQuery, state: FSMContext) -> None:
+    rid = rid_of(cb.data)
+    await state.set_state(Change.gb)
+    await state.update_data(rid=rid)
+    await edit(cb, "✏️ Напиши число ГБ:\n<code>80</code> — поставить лимит ровно 80\n"
+                   "<code>-20</code> — убрать 20\n<code>+15</code> — добавить 15",
+               K.kb(K.back(f"c:{rid}", "❌ Отмена")))
+
+
+# ---------- своё число (срок и трафик) ----------
+
+@router.message(StateFilter(Change.days, Change.gb), F.text)
+async def change_typed(msg: Message, state: FSMContext, xui: XUI) -> None:
+    rid = (await state.get_data())["rid"]
+    parsed = parse_change(msg.text)
+    if parsed is None:
+        await msg.answer("⚠️ Нужно целое число, например <code>80</code>, <code>-20</code> или <code>+15</code>:",
+                         reply_markup=K.kb(K.back(f"c:{rid}", "❌ Отмена")))
+        return
+    apply = apply_term if await state.get_state() == Change.days.state else apply_traffic
+    await state.clear()
+    note = await apply(xui, rid, *parsed)
+    text, markup = await card(xui, rid, note)
+    await msg.answer(text, reply_markup=markup)
+
+
+# ---------- устройства ----------
+
+@router.callback_query(F.data.startswith("dev:"))
+async def devices_ask(cb: CallbackQuery, xui: XUI) -> None:
+    rid = rid_of(cb.data)
+    c = await xui.client(rid)
+    limit = c.get("limitIp") or 0
+    try:
+        ips = iplimit.format_ips(await xui.client_ips(c["email"]))
+    except XUIError as e:
+        log.warning("Не удалось получить IP %s: %s", c["email"], e)
+        ips = []
+    text = f"📱 Устройства <b>{html.escape(c['email'])}</b>\nЛимит: {limit or '♾'}"
+    if ips:
+        text += "\n\nНедавние IP:\n" + "\n".join(f"<code>{html.escape(ip)}</code>" for ip in ips[:20])
+    if limit and not await iplimit.ready():
+        text += f"\n\n{iplimit.WARNING}"
+    await edit(cb, text + "\n\nСколько устройств разрешить одновременно?", K.devices_menu(rid, limit))
+
+
+@router.callback_query(F.data.startswith("dev!:"))
+async def devices_do(cb: CallbackQuery, xui: XUI) -> None:
+    _, rid, n = cb.data.split(":")
+    rid, n = int(rid), int(n)
+    c = await xui.client(rid)
+    await xui.update_client(c["email"], {"limitIp": n})
+    log.info("Лимит устройств %s: %s", c["email"], n)
+    note = f"✅ Лимит устройств: {n or '♾'}"
+    if n and not await iplimit.ready():
+        note += f"\n{iplimit.WARNING}"
+    await render_card(cb, xui, rid, note)
+
+
+@router.callback_query(F.data == "ipcheck")
+async def ip_check(cb: CallbackQuery) -> None:
+    await edit(cb, await iplimit.report(), K.kb([B(text="🔄 Проверить снова", callback_data="ipcheck")], K.back()))
+
+
+# ---------- смена UUID ----------
+
+@router.callback_query(F.data.startswith("uuid?:"))
+async def uuid_ask(cb: CallbackQuery, xui: XUI) -> None:
+    rid = rid_of(cb.data)
+    c = await xui.client(rid)
+    await edit(cb, f"🔄 Сменить UUID у <b>{html.escape(c['email'])}</b>?\n"
+                   "Старая ссылка сразу перестанет работать.",
+               K.confirm("uuid", str(rid), cancel_to=f"c:{rid}"))
+
+
+@router.callback_query(F.data.startswith("uuid!:"))
+async def uuid_do(cb: CallbackQuery, xui: XUI, cfg: Config) -> None:
+    rid = rid_of(cb.data)
+    c = await xui.client(rid)
+    await xui.update_client(c["email"], {"id": str(uuid.uuid4())})
+    log.info("UUID изменён: %s", c["email"])
+    await cb.answer("✅ UUID изменён")
+    c = await xui.client(rid)
+    await send_link(cb.message, xui, c, cfg, f"✅ <b>Новый UUID для {html.escape(c['email'])}</b>", True)
+
+
+# ---------- сброс трафика ----------
+
+@router.callback_query(F.data.startswith("rst?:"))
+async def reset_ask(cb: CallbackQuery, xui: XUI) -> None:
+    rid = rid_of(cb.data)
+    c = await xui.client(rid)
+    await edit(cb, f"♻️ Сбросить трафик у <b>{html.escape(c['email'])}</b>?",
+               K.confirm("rst", str(rid), cancel_to=f"c:{rid}"))
+
+
+@router.callback_query(F.data.startswith("rst!:"))
+async def reset_do(cb: CallbackQuery, xui: XUI) -> None:
+    rid = rid_of(cb.data)
+    c = await xui.client(rid)
+    await xui.reset_client_traffic(c["email"])
+    await render_card(cb, xui, rid, "✅ Трафик сброшен")
+
+
+# ---------- вкл / выкл ----------
+
+@router.callback_query(F.data.startswith("tog?:"))
+async def toggle_ask(cb: CallbackQuery, xui: XUI) -> None:
+    rid = rid_of(cb.data)
+    c = await xui.client(rid)
+    act = "Выключить" if c.get("enable", True) else "Включить"
+    await edit(cb, f"{act} <b>{html.escape(c['email'])}</b>?",
+               K.confirm("tog", str(rid), cancel_to=f"c:{rid}"))
+
+
+@router.callback_query(F.data.startswith("tog!:"))
+async def toggle_do(cb: CallbackQuery, xui: XUI) -> None:
+    rid = rid_of(cb.data)
+    c = await xui.client(rid)
+    await xui.update_client(c["email"], {"enable": not c.get("enable", True)})
+    await render_card(cb, xui, rid)
+
+
+# ---------- удаление ----------
+
+@router.callback_query(F.data.startswith("del?:"))
+async def delete_ask(cb: CallbackQuery, xui: XUI) -> None:
+    rid = rid_of(cb.data)
+    c = await xui.client(rid)
+    await edit(cb, f"🗑 Удалить <b>{html.escape(c['email'])}</b> насовсем?\n"
+                   "Ссылка перестанет работать, это нельзя отменить.",
+               K.confirm("del", str(rid), cancel_to=f"c:{rid}"))
+
+
+@router.callback_query(F.data.startswith("del!:"))
+async def delete_do(cb: CallbackQuery, xui: XUI) -> None:
+    c = await xui.client(rid_of(cb.data))
+    await xui.delete_client(c["email"])
+    log.info("Удалён клиент %s", c["email"])
+    await edit(cb, f"🗑 Клиент <b>{html.escape(c['email'])}</b> удалён",
+               K.kb(K.back("clients", "📋 К клиентам"), K.back("menu", "🏠 Меню")))
+
+
+# ---------- сервер ----------
+
+@router.callback_query(F.data == "status")
+async def status(cb: CallbackQuery, xui: XUI) -> None:
+    s = await xui.server_status()
+    mem, disk, xr = s.get("mem", {}), s.get("disk", {}), s.get("xray", {})
+    up_h = int(s.get("uptime", 0)) // 3600
+    text = (
+        "🖥 <b>Статус сервера</b>\n\n"
+        f"CPU: {s.get('cpu', 0):.1f}%\n"
+        f"RAM: {fmt_bytes(mem.get('current', 0))} / {fmt_bytes(mem.get('total', 0))}\n"
+        f"Диск: {fmt_bytes(disk.get('current', 0))} / {fmt_bytes(disk.get('total', 0))}\n"
+        f"Аптайм: {up_h // 24} д {up_h % 24} ч\n"
+        f"Xray: {'🟢' if xr.get('state') == 'running' else '🔴'} "
+        f"{xr.get('state', '?')} {xr.get('version', '')}"
+    )
+    await edit(cb, text, K.kb([B(text="🔄 Обновить", callback_data="status")], K.back()))
+
+
+@router.callback_query(F.data == "restart?")
+async def restart_ask(cb: CallbackQuery) -> None:
+    await edit(cb, "🔁 Перезапустить Xray?\nВсе клиенты на пару секунд отключатся.",
+               K.confirm("restart"))
+
+
+@router.callback_query(F.data == "restart!")
+async def restart_do(cb: CallbackQuery, xui: XUI) -> None:
+    await xui.restart_xray()
+    log.info("Xray перезапущен")
+    await edit(cb, "✅ Xray перезапущен", K.kb(K.back()))
