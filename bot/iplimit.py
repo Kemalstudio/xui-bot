@@ -81,12 +81,3 @@ async def report() -> str:
                    "• несколько телефонов в одном Wi-Fi считаются одним устройством;\n"
                    "• если телефон ушёл с Wi-Fi на мобильный интернет, адрес Wi-Fi тоже может попасть в бан.")
 
-
-def format_ips(obj) -> list[str]:
-    """Ответ /clients/ips: список строк или объектов с ip — в разных версиях по-разному."""
-    out = []
-    for x in obj if isinstance(obj, list) else []:
-        ip = (x.get("ip") or x.get("IP")) if isinstance(x, dict) else x
-        if ip and str(ip) not in out:
-            out.append(str(ip))
-    return out

@@ -90,6 +90,10 @@ class XUI:
         """Частичное обновление: передаём только меняемые поля, остальные панель сохранит."""
         await self._call("POST", f"/clients/update/{_q(email)}", json=fields)
 
+    async def client_hwids(self, email: str) -> Any:
+        """Устройства, обновлявшие подписку: модель, ОС, приложение, firstSeen/lastSeen (мс)."""
+        return await self._call("POST", f"/clients/hwids/{_q(email)}")
+
     async def client_ips(self, email: str) -> Any:
         return await self._call("POST", f"/clients/ips/{_q(email)}")
 

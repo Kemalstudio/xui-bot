@@ -14,7 +14,7 @@ from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import BufferedInputFile, CallbackQuery, InlineKeyboardMarkup, Message
 from aiogram.types import InlineKeyboardButton as B
 
-from . import iplimit
+from . import devices, iplimit
 from . import keyboards as K
 from .config import Config
 from .limits import DAY_MS, LimitError, parse_change, set_expiry, set_traffic, shift_expiry, shift_traffic
@@ -61,6 +61,14 @@ async def edit(cb: CallbackQuery, text: str, markup=None) -> None:
             # сообщение могло быть фото (QR) — тогда шлём новое
             await cb.message.answer(text, reply_markup=markup, disable_web_page_preview=True)
     await cb.answer()
+
+
+def clip(text: str, limit: int = 4000) -> str:
+    """Telegram не примет сообщение длиннее 4096 символов. Режем по строке, чтобы не порвать HTML."""
+    if len(text) <= limit:
+        return text
+    cut = text.rfind("\n", 0, limit - 20)
+    return text[:cut if cut > 0 else limit - 20] + "\n…"
 
 
 def rid_of(data: str) -> int:
@@ -114,11 +122,11 @@ async def menu(cb: CallbackQuery, state: FSMContext) -> None:
 async def online(cb: CallbackQuery, xui: XUI) -> None:
     emails = await xui.onlines()
     if emails:
-        lines = "\n".join(f"🟢 {html.escape(e)}" for e in emails)
-        text = f"👥 <b>Сейчас онлайн: {len(emails)}</b>\n\n{lines}"
+        blocks = [f"👤 <b>{html.escape(e)}</b>\n{await devices.block(xui, e, online=True)}" for e in emails]
+        text = f"👥 <b>Сейчас онлайн: {len(emails)}</b>\n\n" + "\n\n".join(blocks) + f"\n\n{devices.NOTE}"
     else:
         text = "👥 Сейчас никто не подключён"
-    await edit(cb, text, K.kb([B(text="🔄 Обновить", callback_data="online")], K.back()))
+    await edit(cb, clip(text), K.kb([B(text="🔄 Обновить", callback_data="online")], K.back()))
 
 
 # ---------- список и карточка ----------
@@ -326,17 +334,12 @@ async def devices_ask(cb: CallbackQuery, xui: XUI) -> None:
     rid = rid_of(cb.data)
     c = await xui.client(rid)
     limit = c.get("limitIp") or 0
-    try:
-        ips = iplimit.format_ips(await xui.client_ips(c["email"]))
-    except XUIError as e:
-        log.warning("Не удалось получить IP %s: %s", c["email"], e)
-        ips = []
-    text = f"📱 Устройства <b>{html.escape(c['email'])}</b>\nЛимит: {limit or '♾'}"
-    if ips:
-        text += "\n\nНедавние IP:\n" + "\n".join(f"<code>{html.escape(ip)}</code>" for ip in ips[:20])
+    is_online = c["email"] in set(await xui.onlines())
+    text = (f"📱 Устройства <b>{html.escape(c['email'])}</b>\nЛимит одновременно: {limit or '♾'}\n\n"
+            + await devices.block(xui, c["email"], online=is_online) + f"\n\n{devices.NOTE}")
     if limit and not await iplimit.ready():
         text += f"\n\n{iplimit.WARNING}"
-    await edit(cb, text + "\n\nСколько устройств разрешить одновременно?", K.devices_menu(rid, limit))
+    await edit(cb, clip(text + "\n\nСколько устройств разрешить одновременно?"), K.devices_menu(rid, limit))
 
 
 @router.callback_query(F.data.startswith("dev!:"))
