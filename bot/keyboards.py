@@ -2,6 +2,8 @@
 from aiogram.types import InlineKeyboardButton as B
 from aiogram.types import InlineKeyboardMarkup
 
+from .devices import title
+
 
 def kb(*rows: list[B]) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=list(rows))
@@ -62,15 +64,28 @@ def traffic_menu(rid: int) -> InlineKeyboardMarkup:
     )
 
 
-def devices_menu(rid: int, current: int) -> InlineKeyboardMarkup:
+def devices_menu(rid: int, current: int, devs: list[dict]) -> InlineKeyboardMarkup:
     def btn(n: int, text: str) -> B:
         return B(text=("✅ " if n == current else "") + text, callback_data=f"dev!:{rid}:{n}")
+    dev_btns = [B(text=f"{'🚫' if d.get('blocked') else '⚙️'} {title(d, html_ok=False)}"
+                       f" · {str(d.get('fingerprint') or d['id'])[:4]}"[:60],
+                  callback_data=f"hw:{rid}:{d['id']}") for d in devs[:10]]
     return kb(
+        *grid(dev_btns, 2),
         [btn(n, str(n)) for n in (1, 2, 3, 5)],
         [btn(0, "♾ Без лимита")],
         [B(text="🛡 Проверка лимита", callback_data="ipcheck")],
         back(f"c:{rid}"),
     )
+
+
+def hwid_menu(rid: int, hid: int, blocked: bool) -> InlineKeyboardMarkup:
+    if blocked:
+        rows = [[B(text="✅ Разблокировать", callback_data=f"hwu!:{rid}:{hid}")]]
+    else:
+        rows = [[B(text="🚫 Отключить (запрет + новый ключ)", callback_data=f"hwb!:{rid}:{hid}:1")],
+                [B(text="🚫 Только запретить подписку", callback_data=f"hwb!:{rid}:{hid}:0")]]
+    return kb(*rows, back(f"dev:{rid}"))
 
 
 def confirm(action: str, key: str = "", cancel_to: str = "menu") -> InlineKeyboardMarkup:

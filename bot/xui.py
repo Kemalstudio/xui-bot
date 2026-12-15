@@ -94,6 +94,10 @@ class XUI:
         """Устройства, обновлявшие подписку: модель, ОС, приложение, firstSeen/lastSeen (мс)."""
         return await self._call("POST", f"/clients/hwids/{_q(email)}")
 
+    async def block_hwid(self, email: str, hwid_id: int, blocked: bool) -> None:
+        """Запрет устройству получать подписку. Уже скачанный ключ он НЕ отзывает."""
+        await self._call("POST", f"/clients/hwids/{_q(email)}/{hwid_id}/block", json={"blocked": blocked})
+
     async def client_ips(self, email: str) -> Any:
         return await self._call("POST", f"/clients/ips/{_q(email)}")
 

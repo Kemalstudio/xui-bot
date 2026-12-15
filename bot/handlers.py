@@ -339,7 +339,74 @@ async def devices_ask(cb: CallbackQuery, xui: XUI) -> None:
             + await devices.block(xui, c["email"], online=is_online) + f"\n\n{devices.NOTE}")
     if limit and not await iplimit.ready():
         text += f"\n\n{iplimit.WARNING}"
-    await edit(cb, clip(text + "\n\nСколько устройств разрешить одновременно?"), K.devices_menu(rid, limit))
+    devs = await devices.hwids(xui, c["email"])
+    if devs:
+        text += "\n\n⚙️ Нажми на устройство, чтобы отключить именно его."
+    await edit(cb, clip(text + "\n\nСколько устройств разрешить одновременно?"), K.devices_menu(rid, limit, devs))
+
+
+# ---------- отключить одно устройство ----------
+
+def hw_ids(data: str) -> tuple[int, int]:
+    parts = data.split(":")
+    return int(parts[1]), int(parts[2])
+
+
+@router.callback_query(F.data.startswith("hw:"))
+async def hwid_ask(cb: CallbackQuery, xui: XUI) -> None:
+    rid, hid = hw_ids(cb.data)
+    c = await xui.client(rid)
+    d = await devices.find(xui, c["email"], hid)
+    if d is None:
+        await edit(cb, "⚠️ Устройство не найдено — обнови список", K.kb(K.back(f"dev:{rid}")))
+        return
+    text = f"{devices.device_line(d)}\nКлиент: <b>{html.escape(c['email'])}</b>\n\n"
+    if d.get("blocked"):
+        text += "🚫 Устройство заблокировано: подписку оно не получает."
+    else:
+        text += ("<b>🚫 Отключить</b> — устройству запрещается подписка, и клиенту выдаётся новый ключ (UUID). "
+                 "Старый ключ сразу перестаёт работать, поэтому на этом устройстве VPN отключится.\n"
+                 "⚠️ Остальным устройствам клиента нужно обновить подписку в Happ (потянуть список вниз), "
+                 "иначе у них тоже пропадёт VPN. У кого ключ вставлен ссылкой vless://, тем нужна новая ссылка.\n\n"
+                 "<b>Только запретить подписку</b> — без нового ключа. Устройство не сможет обновить подписку, "
+                 "но <b>уже скачанный ключ продолжит работать</b>.")
+    await edit(cb, text, K.hwid_menu(rid, hid, bool(d.get("blocked"))))
+
+
+@router.callback_query(F.data.startswith("hwb!:"))
+async def hwid_block(cb: CallbackQuery, xui: XUI, cfg: Config) -> None:
+    rid, hid = hw_ids(cb.data)
+    rotate = cb.data.endswith(":1")
+    c = await xui.client(rid)
+    d = await devices.find(xui, c["email"], hid)
+    if d is None:
+        await edit(cb, "⚠️ Устройство не найдено — обнови список", K.kb(K.back(f"dev:{rid}")))
+        return
+    await xui.block_hwid(c["email"], hid, True)
+    log.info("Заблокировано устройство %s (id %s) у %s", d.get("deviceModel"), hid, c["email"])
+    if not rotate:
+        await edit(cb, f"🚫 {devices.label(d)} заблокировано для подписки.\n"
+                       "Уже скачанный ключ на нём продолжит работать.", K.kb(K.back(f"dev:{rid}")))
+        return
+    # Сначала запрет, потом новый ключ: иначе устройство успело бы скачать новый ключ
+    await xui.update_client(c["email"], {"id": str(uuid.uuid4())})
+    log.info("UUID изменён: %s", c["email"])
+    await edit(cb, f"🚫 {devices.label(d)} отключено: подписка запрещена, ключ сменён.\n\n"
+                   "Остальным устройствам клиента обновите подписку в Happ. "
+                   "Новая ссылка ниже — она нужна тем, у кого ключ вставлен вручную.", K.kb(K.back(f"dev:{rid}")))
+    c = await xui.client(rid)
+    await send_link(cb.message, xui, c, cfg, f"🔑 <b>Новый ключ для {html.escape(c['email'])}</b>", False)
+
+
+@router.callback_query(F.data.startswith("hwu!:"))
+async def hwid_unblock(cb: CallbackQuery, xui: XUI) -> None:
+    rid, hid = hw_ids(cb.data)
+    c = await xui.client(rid)
+    await xui.block_hwid(c["email"], hid, False)
+    log.info("Разблокировано устройство id %s у %s", hid, c["email"])
+    d = await devices.find(xui, c["email"], hid)
+    await edit(cb, f"✅ {devices.label(d) if d else 'Устройство'} разблокировано. "
+                   "При следующем обновлении подписки оно снова получит ключ.", K.kb(K.back(f"dev:{rid}")))
 
 
 @router.callback_query(F.data.startswith("dev!:"))

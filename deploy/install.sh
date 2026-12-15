@@ -29,6 +29,16 @@ echo "==> Python-окружение"
 .venv/bin/pip install -q --upgrade pip
 .venv/bin/pip install -q -r requirements.txt
 
+echo "==> Справочник моделей телефонов (код SM-S921B -> Samsung Galaxy S24)"
+mkdir -p data
+if curl -fsS --max-time 120 -o data/devices.csv.tmp https://storage.googleapis.com/play_public/supported_devices.csv \
+   && .venv/bin/python deploy/build_models.py data/devices.csv.tmp data/models.tsv; then
+  :
+else
+  echo "Не удалось обновить справочник — бот покажет коды моделей"
+fi
+rm -f data/devices.csv.tmp
+
 if [ ! -f .env ]; then
   echo "==> Настройка .env"
   # Порт и секретный путь панели берём из самой панели

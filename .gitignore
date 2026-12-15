@@ -2,4 +2,5 @@
 .venv/
 __pycache__/
 *.pyc
+data/
 https://www.svgrepo.com/
