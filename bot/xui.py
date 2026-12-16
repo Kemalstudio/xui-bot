@@ -112,6 +112,24 @@ class XUI:
     async def restart_xray(self) -> None:
         await self._call("POST", "/server/restartXrayService")
 
+    # ---------- настройки панели ----------
+
+    async def settings(self) -> dict:
+        """Все настройки. Секреты (токены, пароли) панель сюда не отдаёт и при сохранении не трогает."""
+        return await self._call("POST", "/setting/all") or {}
+
+    async def set_setting(self, key: str, value: Any) -> None:
+        """Панель сохраняет настройки только целиком: берём все, меняем одну, отправляем обратно."""
+        obj = await self.settings()
+        if key not in obj:
+            raise XUIError(f"В панели нет настройки {key}")
+        obj[key] = value
+        await self._call("POST", "/setting/update", json=obj)
+
+    async def restart_panel(self) -> None:
+        """Перезапуск веб-части панели (Xray и подключения клиентов не трогает)."""
+        await self._call("POST", "/setting/restartPanel")
+
 
 # ---------- хелперы для разбора данных ----------
 

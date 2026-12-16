@@ -35,6 +35,16 @@ class Change(StatesGroup):
     days = State()
     gb = State()
     name = State()
+    note = State()
+
+
+class Ann(StatesGroup):
+    """Ждём текст объявления для Happ."""
+    text = State()
+
+
+NOTE_MAX = 200
+ANN_MAX = 200
 
 
 # ---------- утилиты ----------
@@ -164,7 +174,8 @@ async def card(xui: XUI, rid: int, note: str = "") -> tuple[str, InlineKeyboardM
     text = (
         (f"{note}\n\n" if note else "")
         + f"👤 <b>{html.escape(c['email'])}</b>\n"
-        f"Статус: {'🟢 онлайн' if is_online else '⚪️ офлайн'} · "
+        + (f"📝 <i>{html.escape(c['comment'])}</i>\n" if c.get("comment") else "")
+        + f"Статус: {'🟢 онлайн' if is_online else '⚪️ офлайн'} · "
         f"{'включён' if c.get('enable', True) else '🔴 выключен'}\n"
         f"UUID: <code>{c.get('uuid', '—')}</code>\n"
         f"Трафик: {fmt_bytes(used)} / {fmt_bytes(total) if total else '♾'}"
@@ -372,6 +383,117 @@ async def rename_typed(msg: Message, state: FSMContext, xui: XUI) -> None:
     log.info("Переименован клиент %s → %s", old, new)
     text, markup = await card(xui, rid, f"✅ Переименован: {html.escape(old)} → <b>{html.escape(new)}</b>")
     await msg.answer(text, reply_markup=markup)
+
+
+# ---------- заметка (видна только админу) ----------
+
+@router.callback_query(F.data.startswith("note:"))
+async def note_ask(cb: CallbackQuery, xui: XUI, state: FSMContext) -> None:
+    rid = rid_of(cb.data)
+    c = await xui.client(rid)
+    await state.set_state(Change.note)
+    await state.update_data(rid=rid)
+    cur = c.get("comment") or ""
+    rows = [[B(text="🗑 Стереть заметку", callback_data=f"note-:{rid}")]] if cur else []
+    await edit(cb, f"📝 Заметка для <b>{html.escape(c['email'])}</b>\n"
+                   f"Сейчас: {html.escape(cur) if cur else '—'}\n\n"
+                   f"Напиши новую заметку сообщением (до {NOTE_MAX} символов).\n"
+                   "Её видишь только ты — в боте и в панели. Клиент в Happ её не видит.",
+               K.kb(*rows, K.back(f"c:{rid}", "❌ Отмена")))
+
+
+@router.message(StateFilter(Change.note), F.text)
+async def note_typed(msg: Message, state: FSMContext, xui: XUI) -> None:
+    rid = (await state.get_data())["rid"]
+    text = msg.text.strip()
+    if len(text) > NOTE_MAX:
+        await msg.answer(f"⚠️ Слишком длинно: {len(text)} символов, можно до {NOTE_MAX}. Напиши короче:",
+                         reply_markup=K.kb(K.back(f"c:{rid}", "❌ Отмена")))
+        return
+    await state.clear()
+    c = await xui.client(rid)
+    await xui.update_client(c["email"], {"comment": text})
+    log.info("Заметка %s изменена", c["email"])
+    text_, markup = await card(xui, rid, "✅ Заметка сохранена")
+    await msg.answer(text_, reply_markup=markup)
+
+
+@router.callback_query(F.data.startswith("note-:"))
+async def note_clear(cb: CallbackQuery, xui: XUI, state: FSMContext) -> None:
+    await state.clear()
+    rid = rid_of(cb.data)
+    c = await xui.client(rid)
+    await xui.update_client(c["email"], {"comment": ""})
+    await render_card(cb, xui, rid, "🗑 Заметка стёрта")
+
+
+# ---------- объявление в Happ (одно для всех клиентов) ----------
+
+def ann_preview(text: str, name: str) -> str:
+    return html.escape(text.replace("{{EMAIL}}", name))
+
+
+async def publish_announce(xui: XUI, text: str) -> None:
+    await xui.set_setting("subAnnounce", text)
+    # сервер подписок читает настройки при запуске — без перезапуска панели Happ увидит старый текст
+    await xui.restart_panel()
+    log.info("Объявление в Happ: %r", text)
+
+
+@router.callback_query(F.data == "ann")
+async def announce_ask(cb: CallbackQuery, xui: XUI, state: FSMContext) -> None:
+    await state.clear()
+    await state.set_state(Ann.text)
+    cur = (await xui.settings()).get("subAnnounce") or ""
+    rows = [[B(text="🗑 Убрать объявление", callback_data="ann-?")]] if cur else []
+    await edit(cb, "📢 <b>Объявление в Happ</b>\n"
+                   "Его видят <b>все</b> клиенты вверху подписки, после её обновления.\n\n"
+                   f"Сейчас: {html.escape(cur) if cur else '— нет'}\n\n"
+                   f"Напиши новый текст сообщением (до {ANN_MAX} символов).\n"
+                   "<code>{{EMAIL}}</code> заменится на имя клиента, например:\n"
+                   "<code>Привет, {{EMAIL}}! Оплата до 5 числа. Вопросы — @kemal</code>",
+               K.kb(*rows, K.back()))
+
+
+@router.message(StateFilter(Ann.text), F.text)
+async def announce_typed(msg: Message, state: FSMContext, xui: XUI) -> None:
+    text = msg.text.strip()
+    if len(text) > ANN_MAX:
+        await msg.answer(f"⚠️ Слишком длинно: {len(text)} символов, можно до {ANN_MAX}. Напиши короче:",
+                         reply_markup=K.kb(K.back()))
+        return
+    await state.update_data(ann=text)
+    example = next((c.get("email") for c in await xui.clients() if c.get("email")), "siri")
+    await msg.answer(f"📢 Так увидит клиент <b>{html.escape(example)}</b>:\n\n"
+                     f"<blockquote>{ann_preview(text, example)}</blockquote>\n"
+                     "Опубликовать для всех? Панель перезапустится на пару секунд, VPN не отключится.",
+                     reply_markup=K.kb([B(text="✅ Опубликовать", callback_data="ann!"),
+                                        B(text="✏️ Другой текст", callback_data="ann")],
+                                       K.back("menu", "❌ Отмена")))
+
+
+@router.callback_query(F.data == "ann!")
+async def announce_do(cb: CallbackQuery, xui: XUI, state: FSMContext) -> None:
+    text = (await state.get_data()).get("ann")
+    if not text:
+        await edit(cb, "⚠️ Текст потерялся — напиши его ещё раз", K.kb([B(text="📢 Объявление", callback_data="ann")]))
+        return
+    await state.clear()
+    await publish_announce(xui, text)
+    await edit(cb, "✅ Объявление опубликовано. Клиенты увидят его, когда Happ обновит подписку "
+                   "(потянуть список вниз или само в течение 12 часов).", K.kb(K.back("menu", "🏠 Меню")))
+
+
+@router.callback_query(F.data == "ann-?")
+async def announce_clear_ask(cb: CallbackQuery, state: FSMContext) -> None:
+    await state.clear()
+    await edit(cb, "🗑 Убрать объявление у всех клиентов?", K.confirm("ann-", cancel_to="ann"))
+
+
+@router.callback_query(F.data == "ann-!")
+async def announce_clear(cb: CallbackQuery, xui: XUI) -> None:
+    await publish_announce(xui, "")
+    await edit(cb, "🗑 Объявление убрано.", K.kb(K.back("menu", "🏠 Меню")))
 
 
 # ---------- устройства ----------

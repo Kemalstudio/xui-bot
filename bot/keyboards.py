@@ -21,6 +21,7 @@ def main_menu() -> InlineKeyboardMarkup:
         [B(text="🖥 Статус сервера", callback_data="status"),
          B(text="🔁 Перезапуск Xray", callback_data="restart?")],
         [B(text="🛡 Проверка лимита устройств", callback_data="ipcheck")],
+        [B(text="📢 Объявление в Happ", callback_data="ann")],
     )
 
 
@@ -36,7 +37,8 @@ def client_menu(rid: int, enabled: bool) -> InlineKeyboardMarkup:
         [B(text="⏳ Срок ±", callback_data=f"ext:{rid}"),
          B(text="📦 Трафик ±", callback_data=f"add:{rid}"),
          B(text="📱 Устройства", callback_data=f"dev:{rid}")],
-        [B(text="✏️ Переименовать", callback_data=f"ren:{rid}")],
+        [B(text="✏️ Переименовать", callback_data=f"ren:{rid}"),
+         B(text="📝 Заметка", callback_data=f"note:{rid}")],
         [B(text="🔄 Сменить UUID", callback_data=f"uuid?:{rid}"),
          B(text="♻️ Сброс трафика", callback_data=f"rst?:{rid}")],
         [B(text="⏸ Выключить" if enabled else "▶️ Включить", callback_data=f"tog?:{rid}"),
