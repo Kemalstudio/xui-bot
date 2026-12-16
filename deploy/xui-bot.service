@@ -17,6 +17,9 @@ ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=true
 ReadOnlyPaths=/opt/xui-bot
+# Тревоги хранят состояние здесь (/var/lib/xui-bot), код остаётся только для чтения
+StateDirectory=xui-bot
+StateDirectoryMode=0750
 
 [Install]
 WantedBy=multi-user.target

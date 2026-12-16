@@ -21,7 +21,8 @@ def main_menu() -> InlineKeyboardMarkup:
         [B(text="🖥 Статус сервера", callback_data="status"),
          B(text="🔁 Перезапуск Xray", callback_data="restart?")],
         [B(text="🛡 Проверка лимита устройств", callback_data="ipcheck")],
-        [B(text="📢 Объявление в Happ", callback_data="ann")],
+        [B(text="📢 Объявление в Happ", callback_data="ann"),
+         B(text="🚨 Тревоги", callback_data="al")],
     )
 
 
