@@ -20,7 +20,6 @@ def main_menu() -> InlineKeyboardMarkup:
          B(text="📋 Клиенты", callback_data="clients")],
         [B(text="🖥 Статус сервера", callback_data="status"),
          B(text="🔁 Перезапуск Xray", callback_data="restart?")],
-        [B(text="🛡 Проверка лимита устройств", callback_data="ipcheck")],
         [B(text="📢 Объявление в Happ", callback_data="ann"),
          B(text="🚨 Тревоги", callback_data="al")],
     )
@@ -32,9 +31,8 @@ def back(to: str = "menu", text: str = "⬅️ Назад") -> list[B]:
 
 def client_menu(rid: int, enabled: bool) -> InlineKeyboardMarkup:
     return kb(
-        [B(text="🔗 Ссылка", callback_data=f"link:{rid}"),
-         B(text="📷 QR", callback_data=f"qr:{rid}"),
-         B(text="🔐 Happ", callback_data=f"happ:{rid}")],
+        [B(text="🔐 Happ-ссылка", callback_data=f"link:{rid}"),
+         B(text="📷 QR для Happ", callback_data=f"qr:{rid}")],
         [B(text="⏳ Срок ±", callback_data=f"ext:{rid}"),
          B(text="📦 Трафик ±", callback_data=f"add:{rid}"),
          B(text="📱 Устройства", callback_data=f"dev:{rid}")],
@@ -78,7 +76,6 @@ def devices_menu(rid: int, current: int, devs: list[dict]) -> InlineKeyboardMark
         *grid(dev_btns, 2),
         [btn(n, str(n)) for n in (1, 2, 3, 5)],
         [btn(0, "♾ Без лимита")],
-        [B(text="🛡 Проверка лимита", callback_data="ipcheck")],
         back(f"c:{rid}"),
     )
 
@@ -87,7 +84,8 @@ def hwid_menu(rid: int, hid: int, blocked: bool) -> InlineKeyboardMarkup:
     if blocked:
         rows = [[B(text="✅ Разблокировать", callback_data=f"hwu!:{rid}:{hid}")]]
     else:
-        rows = [[B(text="🚫 Отключить (запрет + новый ключ)", callback_data=f"hwb!:{rid}:{hid}:1")],
+        rows = [[B(text="🗑 Убрать из подписки (освободить место)", callback_data=f"hwd!:{rid}:{hid}")],
+                [B(text="🚫 Отключить (запрет + новый ключ)", callback_data=f"hwb!:{rid}:{hid}:1")],
                 [B(text="🚫 Только запретить подписку", callback_data=f"hwb!:{rid}:{hid}:0")]]
     return kb(*rows, back(f"dev:{rid}"))
 

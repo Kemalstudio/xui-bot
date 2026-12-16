@@ -15,11 +15,10 @@ from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import BufferedInputFile, CallbackQuery, InlineKeyboardMarkup, Message
 from aiogram.types import InlineKeyboardButton as B
 
-from . import devices, iplimit
+from . import devices
 from . import keyboards as K
-from .config import Config
 from .limits import DAY_MS, LimitError, parse_change, set_expiry, set_traffic, shift_expiry, shift_traffic
-from .links import qr_png, vless_link
+from .links import qr_png
 from .xui import XUI, XUIError
 
 log = logging.getLogger(__name__)
@@ -43,6 +42,8 @@ class Ann(StatesGroup):
     text = State()
 
 
+LIMIT_HELP = ("ℹ️ Лимит телефонов проверяет панель при загрузке подписки: телефон сверх лимита "
+              "или без ID получит отказ, даже если ему переслали Happ-ссылку.")
 NOTE_MAX = 200
 ANN_MAX = 200
 
@@ -89,30 +90,20 @@ def rid_of(data: str) -> int:
     return int(data.split(":")[1])
 
 
-async def client_links(xui: XUI, c: dict, cfg: Config) -> list[str]:
-    """vless-ссылки клиента по всем его инбаундам, с публичным IP сервера."""
-    ids = set(c.get("inboundIds") or [])
-    client = {"id": c.get("uuid", ""), "flow": c.get("flow", ""), "email": c.get("email", "")}
-    links = []
-    for ib in await xui.inbounds():
-        if ib.get("id") in ids:
-            link = vless_link(ib, client, cfg.server_host)
-            if link:
-                links.append(link)
-    return links
+HAPP_HINT = ("📲 Как добавить: скопируй ссылку → Happ → ➕ → «Вставить из буфера», "
+             "или отсканируй QR в Happ. Ключ внутри зашифрован и открывается только в Happ.")
 
 
-async def send_link(target: Message, xui: XUI, c: dict, cfg: Config, title: str, with_qr: bool) -> None:
-    links = await client_links(xui, c, cfg)
-    if not links:
-        await target.answer("Для этого протокола бот ссылку не собирает — возьми её в панели.")
-        return
-    text = title + "".join(f"\n\n<code>{html.escape(link)}</code>" for link in links)
-    if cfg.sub_url and c.get("subId"):
-        text += f"\n\n📥 Подписка для Happ (видно ГБ и срок):\n<code>{cfg.sub_url}/{c['subId']}</code>"
-    if with_qr:
-        await target.answer_photo(BufferedInputFile(qr_png(links[0]), "qr.png"), caption=text[:1024])
-    else:
+async def send_link(target: Message, xui: XUI, c: dict, title: str, with_qr: bool) -> None:
+    """Выдаём только зашифрованную Happ-ссылку на подписку: голую vless:// бот больше не показывает."""
+    link = await xui.happ_link(c["id"])
+    text = f"{title}\n\n<code>{html.escape(link)}</code>\n\n{HAPP_HINT}"
+    if not with_qr:
+        await target.answer(text, disable_web_page_preview=True)
+    elif len(text) <= 1024:
+        await target.answer_photo(BufferedInputFile(qr_png(link), "qr.png"), caption=text)
+    else:  # подпись к фото не длиннее 1024 символов
+        await target.answer_photo(BufferedInputFile(qr_png(link), "qr.png"), caption=title)
         await target.answer(text, disable_web_page_preview=True)
 
 
@@ -181,7 +172,7 @@ async def card(xui: XUI, rid: int, note: str = "") -> tuple[str, InlineKeyboardM
         f"Трафик: {fmt_bytes(used)} / {fmt_bytes(total) if total else '♾'}"
         f"  (⬆️ {fmt_bytes(t.get('up', 0))} ⬇️ {fmt_bytes(t.get('down', 0))})\n"
         f"Срок: {fmt_expiry(c.get('expiryTime', 0))}\n"
-        f"Устройств: {c.get('limitIp') or '♾'}"
+        f"Телефонов: {c.get('limitHwid') or '♾'}"
     )
     return text, K.client_menu(rid, c.get("enable", True))
 
@@ -193,29 +184,18 @@ async def render_card(cb: CallbackQuery, xui: XUI, rid: int, note: str = "") -> 
 
 # ---------- ссылка / QR / Happ ----------
 
-@router.callback_query(F.data.startswith("link:"))
-async def link(cb: CallbackQuery, xui: XUI, cfg: Config) -> None:
+@router.callback_query(F.data.startswith(("link:", "happ:")))  # happ: — кнопки из старых сообщений
+async def link(cb: CallbackQuery, xui: XUI) -> None:
     c = await xui.client(rid_of(cb.data))
-    await send_link(cb.message, xui, c, cfg, f"🔗 <b>{html.escape(c['email'])}</b> (нажми, чтобы скопировать)", False)
+    await send_link(cb.message, xui, c, f"🔐 <b>Happ-ссылка для {html.escape(c['email'])}</b> (нажми, чтобы скопировать)",
+                    False)
     await cb.answer()
 
 
 @router.callback_query(F.data.startswith("qr:"))
-async def qr(cb: CallbackQuery, xui: XUI, cfg: Config) -> None:
+async def qr(cb: CallbackQuery, xui: XUI) -> None:
     c = await xui.client(rid_of(cb.data))
-    await send_link(cb.message, xui, c, cfg, f"📷 <b>{html.escape(c['email'])}</b>", True)
-    await cb.answer()
-
-
-@router.callback_query(F.data.startswith("happ:"))
-async def happ(cb: CallbackQuery, xui: XUI) -> None:
-    rid = rid_of(cb.data)
-    c = await xui.client(rid)
-    link_ = await xui.happ_link(rid)
-    await cb.message.answer(
-        f"🔐 <b>Happ-ссылка для {html.escape(c['email'])}</b>\n"
-        f"Ключ внутри не виден.\n\n<code>{html.escape(link_)}</code>"
-    )
+    await send_link(cb.message, xui, c, f"📷 <b>{html.escape(c['email'])}</b> — QR для Happ", True)
     await cb.answer()
 
 
@@ -502,16 +482,19 @@ async def announce_clear(cb: CallbackQuery, xui: XUI) -> None:
 async def devices_ask(cb: CallbackQuery, xui: XUI) -> None:
     rid = rid_of(cb.data)
     c = await xui.client(rid)
-    limit = c.get("limitIp") or 0
+    limit = c.get("limitHwid") or 0
     is_online = c["email"] in set(await xui.onlines())
-    text = (f"📱 Устройства <b>{html.escape(c['email'])}</b>\nЛимит одновременно: {limit or '♾'}\n\n"
-            + await devices.block(xui, c["email"], online=is_online) + f"\n\n{devices.NOTE}")
-    if limit and not await iplimit.ready():
-        text += f"\n\n{iplimit.WARNING}"
     devs = await devices.hwids(xui, c["email"])
+    used = sum(1 for d in devs if not d.get("blocked"))
+    text = (f"📱 Устройства <b>{html.escape(c['email'])}</b>\n"
+            f"Лимит телефонов: {limit or '♾'} · зарегистрировано: {used}\n\n"
+            + await devices.block(xui, c["email"], online=is_online) + f"\n\n{devices.NOTE}")
+    if limit and used > limit:
+        text += (f"\n\n⚠️ Телефонов больше лимита: они зарегистрировались раньше. "
+                 "Нажми на лишний телефон → 🗑 Убрать из подписки.")
     if devs:
-        text += "\n\n⚙️ Нажми на устройство, чтобы отключить именно его."
-    await edit(cb, clip(text + "\n\nСколько устройств разрешить одновременно?"), K.devices_menu(rid, limit, devs))
+        text += "\n\n⚙️ Нажми на устройство, чтобы убрать или заблокировать именно его."
+    await edit(cb, clip(text + f"\n\n{LIMIT_HELP}\nСколько телефонов разрешить?"), K.devices_menu(rid, limit, devs))
 
 
 # ---------- отключить одно устройство ----------
@@ -533,7 +516,10 @@ async def hwid_ask(cb: CallbackQuery, xui: XUI) -> None:
     if d.get("blocked"):
         text += "🚫 Устройство заблокировано: подписку оно не получает."
     else:
-        text += ("<b>🚫 Отключить</b> — устройству запрещается подписка, и клиенту выдаётся новый ключ (UUID). "
+        text += ("<b>🗑 Убрать из подписки</b> — освобождает место под лимитом. Подписку этот телефон "
+                 "больше не получит, если места нет, а при обновлении Happ заменит сервер на нерабочий. "
+                 "Если место свободно, телефон сможет зарегистрироваться снова — тогда лучше 🚫.\n\n"
+                 "<b>🚫 Отключить</b> — устройству запрещается подписка, и клиенту выдаётся новый ключ (UUID). "
                  "Старый ключ сразу перестаёт работать, поэтому на этом устройстве VPN отключится.\n"
                  "⚠️ Остальным устройствам клиента нужно обновить подписку в Happ (потянуть список вниз), "
                  "иначе у них тоже пропадёт VPN. У кого ключ вставлен ссылкой vless://, тем нужна новая ссылка.\n\n"
@@ -543,7 +529,7 @@ async def hwid_ask(cb: CallbackQuery, xui: XUI) -> None:
 
 
 @router.callback_query(F.data.startswith("hwb!:"))
-async def hwid_block(cb: CallbackQuery, xui: XUI, cfg: Config) -> None:
+async def hwid_block(cb: CallbackQuery, xui: XUI) -> None:
     rid, hid = hw_ids(cb.data)
     rotate = cb.data.endswith(":1")
     c = await xui.client(rid)
@@ -561,10 +547,19 @@ async def hwid_block(cb: CallbackQuery, xui: XUI, cfg: Config) -> None:
     await xui.update_client(c["email"], {"id": str(uuid.uuid4())})
     log.info("UUID изменён: %s", c["email"])
     await edit(cb, f"🚫 {devices.label(d)} отключено: подписка запрещена, ключ сменён.\n\n"
-                   "Остальным устройствам клиента обновите подписку в Happ. "
-                   "Новая ссылка ниже — она нужна тем, у кого ключ вставлен вручную.", K.kb(K.back(f"dev:{rid}")))
+                   "Остальным устройствам клиента нужно обновить подписку в Happ (потянуть список вниз) — "
+                   "Happ-ссылка у них та же.", K.kb(K.back(f"dev:{rid}")))
+
+
+@router.callback_query(F.data.startswith("hwd!:"))
+async def hwid_delete(cb: CallbackQuery, xui: XUI) -> None:
+    rid, hid = hw_ids(cb.data)
     c = await xui.client(rid)
-    await send_link(cb.message, xui, c, cfg, f"🔑 <b>Новый ключ для {html.escape(c['email'])}</b>", False)
+    d = await devices.find(xui, c["email"], hid)
+    await xui.delete_hwid(c["email"], hid)
+    log.info("Убрано из подписки устройство id %s у %s", hid, c["email"])
+    await edit(cb, f"🗑 {devices.label(d) if d else 'Устройство'} убрано из подписки, место освободилось.",
+               K.kb(K.back(f"dev:{rid}")))
 
 
 @router.callback_query(F.data.startswith("hwu!:"))
@@ -583,17 +578,15 @@ async def devices_do(cb: CallbackQuery, xui: XUI) -> None:
     _, rid, n = cb.data.split(":")
     rid, n = int(rid), int(n)
     c = await xui.client(rid)
-    await xui.update_client(c["email"], {"limitIp": n})
-    log.info("Лимит устройств %s: %s", c["email"], n)
-    note = f"✅ Лимит устройств: {n or '♾'}"
-    if n and not await iplimit.ready():
-        note += f"\n{iplimit.WARNING}"
-    await render_card(cb, xui, rid, note)
+    # limitIp работает только через fail2ban (он выключен) и банит IP — оставляем лимит только по телефонам
+    await xui.update_client(c["email"], {"limitHwid": n, "limitIp": 0})
+    log.info("Лимит телефонов %s: %s", c["email"], n)
+    await render_card(cb, xui, rid, f"✅ Лимит телефонов: {n or '♾'}")
 
 
-@router.callback_query(F.data == "ipcheck")
+@router.callback_query(F.data == "ipcheck")  # кнопка из старых сообщений
 async def ip_check(cb: CallbackQuery) -> None:
-    await edit(cb, await iplimit.report(), K.kb([B(text="🔄 Проверить снова", callback_data="ipcheck")], K.back()))
+    await cb.answer("Лимит теперь считается по телефонам: 📋 Клиенты → клиент → 📱 Устройства", show_alert=True)
 
 
 # ---------- смена UUID ----------
@@ -603,19 +596,22 @@ async def uuid_ask(cb: CallbackQuery, xui: XUI) -> None:
     rid = rid_of(cb.data)
     c = await xui.client(rid)
     await edit(cb, f"🔄 Сменить UUID у <b>{html.escape(c['email'])}</b>?\n"
-                   "Старая ссылка сразу перестанет работать.",
+                   "Старые ключи сразу перестанут работать. У кого подписка Happ — "
+                   "обновят подписку и продолжат, у кого голый vless:// — отключатся.",
                K.confirm("uuid", str(rid), cancel_to=f"c:{rid}"))
 
 
 @router.callback_query(F.data.startswith("uuid!:"))
-async def uuid_do(cb: CallbackQuery, xui: XUI, cfg: Config) -> None:
+async def uuid_do(cb: CallbackQuery, xui: XUI) -> None:
     rid = rid_of(cb.data)
     c = await xui.client(rid)
     await xui.update_client(c["email"], {"id": str(uuid.uuid4())})
     log.info("UUID изменён: %s", c["email"])
     await cb.answer("✅ UUID изменён")
     c = await xui.client(rid)
-    await send_link(cb.message, xui, c, cfg, f"✅ <b>Новый UUID для {html.escape(c['email'])}</b>", True)
+    await send_link(cb.message, xui, c, f"✅ <b>UUID сменён у {html.escape(c['email'])}</b>\n"
+                                         "Happ-ссылка та же: в Happ достаточно обновить подписку. "
+                                         "Старые ключи vless:// перестали работать.", True)
 
 
 # ---------- сброс трафика ----------

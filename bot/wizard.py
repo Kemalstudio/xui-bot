@@ -12,12 +12,10 @@ from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import CallbackQuery, Message
 from aiogram.types import InlineKeyboardButton as B
 
-from . import iplimit
 from . import keyboards as K
-from .config import Config
-from .handlers import NAME_RE, client_links, edit
+from .handlers import HAPP_HINT, NAME_RE, edit
 from .limits import DAY_MS, GB
-from .xui import XUI, as_obj
+from .xui import XUI, XUIError, as_obj
 
 router = Router()
 
@@ -45,7 +43,7 @@ def summary(d: dict) -> str:
             f"📡 Инбаунд: {html.escape(d.get('ib_name', '?'))}\n"
             f"📦 Трафик: {gb}\n"
             f"⏳ Срок: {term}\n"
-            f"📱 Устройств: {d.get('ip') or '♾'}")
+            f"📱 Телефонов: {d.get('ip') or '♾'}")
 
 
 async def ask(target: CallbackQuery | Message, text: str, markup) -> None:
@@ -217,7 +215,8 @@ async def start_chosen(cb: CallbackQuery, state: FSMContext) -> None:
 
 async def step_devices(target, state: FSMContext) -> None:
     btns = [B(text=str(n), callback_data=f"nc:ip:{n}") for n in DEVICES]
-    await ask(target, "5️⃣ Сколько устройств одновременно (лимит IP)?",
+    await ask(target, "5️⃣ На скольких телефонах будет работать подписка?\n"
+                      "Лишний телефон получит отказ, даже если ему переслать ссылку.",
               K.kb(btns, [B(text="♾ Без лимита", callback_data="nc:ip:0")], CANCEL))
 
 
@@ -252,7 +251,7 @@ def build_client(d: dict) -> dict:
         "subId": "".join(secrets.choice(alphabet) for _ in range(16)),
         "totalGB": d.get("gb", 0) * GB,
         "expiryTime": expiry,
-        "limitIp": d.get("ip", 0),
+        "limitHwid": d.get("ip", 0),  # лимит телефонов по подписке Happ
         "enable": True,
         "comment": "created by telegram bot",
     }
@@ -262,7 +261,7 @@ def build_client(d: dict) -> dict:
 
 
 @router.callback_query(F.data == "nc:ok")
-async def create(cb: CallbackQuery, state: FSMContext, xui: XUI, cfg: Config) -> None:
+async def create(cb: CallbackQuery, state: FSMContext, xui: XUI) -> None:
     d = await state.get_data()
     if "name" not in d or "ib_id" not in d:
         await state.clear()
@@ -271,18 +270,14 @@ async def create(cb: CallbackQuery, state: FSMContext, xui: XUI, cfg: Config) ->
     await xui.add_client(build_client(d), [d["ib_id"]])
     await state.clear()
     c = next(x for x in await xui.clients() if x.get("email") == d["name"])
-    links = await client_links(xui, c, cfg)
     text = f"✅ <b>Клиент создан</b>\n\n{summary(d)}"
-    if cfg.sub_url and c.get("subId"):
-        text += ("\n\n📥 <b>Подписка для Happ</b> (покажет остаток ГБ и срок):\n"
-                 f"<code>{cfg.sub_url}/{c['subId']}</code>")
-    if d.get("ip") and not await iplimit.ready():
-        text += f"\n\n{iplimit.WARNING}"
-    if links:
-        text += f"\n\n🔗 Ссылка (нажми, чтобы скопировать):\n<code>{html.escape(links[0])}</code>"
+    try:
+        link = await xui.happ_link(c["id"])
+        text += f"\n\n🔐 Happ-ссылка (нажми, чтобы скопировать):\n<code>{html.escape(link)}</code>\n\n{HAPP_HINT}"
+    except XUIError as e:  # клиент уже создан — показываем итог, а про ссылку предупреждаем
+        text += f"\n\n⚠️ {html.escape(str(e))}"
     await edit(cb, text, K.kb(
-        [B(text="📷 QR-код", callback_data=f"qr:{c['id']}"),
-         B(text="🔐 Happ-ссылка", callback_data=f"happ:{c['id']}")],
+        [B(text="📷 QR для Happ", callback_data=f"qr:{c['id']}")],
         [B(text="👤 Карточка", callback_data=f"c:{c['id']}"),
          B(text="🏠 Меню", callback_data="menu")],
     ))

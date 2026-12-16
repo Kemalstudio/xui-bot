@@ -80,8 +80,8 @@ class XUI:
             obj = await self._call("POST", f"/clients/happLink/{rid}") or {}
         except XUIError as e:
             raise XUIError(
-                "Панель не выдала Happ-ссылку. Она шифрует ссылку подписки, поэтому нужно: "
-                "в панели включить Happ-ссылки и подписку, и открыть порт подписки (2096). "
+                "Панель не выдала Happ-ссылку. Нужно в панели включить подписку и "
+                "«Зашифрованные ссылки Happ» (настройка happLinkEnable), и открыть порт подписки (2096). "
                 f"Ответ панели: {e}"
             )
         return obj.get("encryptedLink", "")
@@ -97,6 +97,10 @@ class XUI:
     async def block_hwid(self, email: str, hwid_id: int, blocked: bool) -> None:
         """Запрет устройству получать подписку. Уже скачанный ключ он НЕ отзывает."""
         await self._call("POST", f"/clients/hwids/{_q(email)}/{hwid_id}/block", json={"blocked": blocked})
+
+    async def delete_hwid(self, email: str, hwid_id: int) -> None:
+        """Убрать телефон из подписки: освобождает место под лимитом. Заблокированный сначала разблокировать."""
+        await self._call("DELETE", f"/clients/hwids/{_q(email)}/{hwid_id}")
 
     async def client_ips(self, email: str) -> Any:
         return await self._call("POST", f"/clients/ips/{_q(email)}")
