@@ -46,7 +46,7 @@ def vless_link(inbound: dict, client: dict, host: str) -> str | None:
         p["flow"] = client["flow"]
 
     query = urlencode({k: v for k, v in p.items() if v}, quote_via=quote)
-    name = quote(f"{inbound.get('remark', '')}-{client.get('email', '')}")
+    name = quote(client.get("email", ""))  # в приложении видно только имя клиента
     return f"vless://{client['id']}@{host}:{inbound['port']}?{query}#{name}"
 
 

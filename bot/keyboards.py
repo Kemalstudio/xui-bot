@@ -36,6 +36,7 @@ def client_menu(rid: int, enabled: bool) -> InlineKeyboardMarkup:
         [B(text="⏳ Срок ±", callback_data=f"ext:{rid}"),
          B(text="📦 Трафик ±", callback_data=f"add:{rid}"),
          B(text="📱 Устройства", callback_data=f"dev:{rid}")],
+        [B(text="✏️ Переименовать", callback_data=f"ren:{rid}")],
         [B(text="🔄 Сменить UUID", callback_data=f"uuid?:{rid}"),
          B(text="♻️ Сброс трафика", callback_data=f"rst?:{rid}")],
         [B(text="⏸ Выключить" if enabled else "▶️ Включить", callback_data=f"tog?:{rid}"),

@@ -2,6 +2,7 @@
 import html
 import logging
 import math
+import re
 import time
 import uuid
 from datetime import datetime
@@ -25,12 +26,15 @@ log = logging.getLogger(__name__)
 router = Router()
 
 MENU_TEXT = "🛡 <b>Панель 3x-ui</b>\nВыбери действие:"
+NAME_RE = re.compile(r"^[A-Za-z0-9_.-]{2,32}$")  # имя клиента (в панели это email)
+NAME_RULES = "латиница, цифры, <code>- _ .</code>, 2–32 символа"
 
 
 class Change(StatesGroup):
     """Ждём от админа своё число для клиента rid."""
     days = State()
     gb = State()
+    name = State()
 
 
 # ---------- утилиты ----------
@@ -324,6 +328,49 @@ async def change_typed(msg: Message, state: FSMContext, xui: XUI) -> None:
     await state.clear()
     note = await apply(xui, rid, *parsed)
     text, markup = await card(xui, rid, note)
+    await msg.answer(text, reply_markup=markup)
+
+
+# ---------- переименование ----------
+
+@router.callback_query(F.data.startswith("ren:"))
+async def rename_ask(cb: CallbackQuery, xui: XUI, state: FSMContext) -> None:
+    rid = rid_of(cb.data)
+    c = await xui.client(rid)
+    await state.set_state(Change.name)
+    await state.update_data(rid=rid)
+    await edit(cb, f"✏️ Новое имя для <b>{html.escape(c['email'])}</b>\n"
+                   f"Напиши сообщением ({NAME_RULES}).\n\n"
+                   "Ключ и подписка не меняются, VPN у клиента не отключится. "
+                   "Новое имя появится в Happ после обновления подписки.",
+               K.kb(K.back(f"c:{rid}", "❌ Отмена")))
+
+
+@router.message(StateFilter(Change.name), F.text)
+async def rename_typed(msg: Message, state: FSMContext, xui: XUI) -> None:
+    rid = (await state.get_data())["rid"]
+    cancel = K.kb(K.back(f"c:{rid}", "❌ Отмена"))
+    new = msg.text.strip()
+    if not NAME_RE.match(new):
+        await msg.answer(f"⚠️ Только {NAME_RULES}. Попробуй ещё:", reply_markup=cancel)
+        return
+    clients_ = await xui.clients()
+    c = next((x for x in clients_ if x.get("id") == rid), None)
+    if c is None:
+        await state.clear()
+        await msg.answer("⚠️ Клиент не найден — обнови список", reply_markup=K.kb(K.back("clients")))
+        return
+    old = c["email"]
+    if new == old:
+        await msg.answer("Имя то же самое. Напиши другое:", reply_markup=cancel)
+        return
+    if any(x.get("email", "").lower() == new.lower() and x.get("id") != rid for x in clients_):
+        await msg.answer(f"⚠️ Имя <b>{html.escape(new)}</b> уже занято. Напиши другое:", reply_markup=cancel)
+        return
+    await state.clear()
+    await xui.update_client(old, {"email": new})
+    log.info("Переименован клиент %s → %s", old, new)
+    text, markup = await card(xui, rid, f"✅ Переименован: {html.escape(old)} → <b>{html.escape(new)}</b>")
     await msg.answer(text, reply_markup=markup)
 
 

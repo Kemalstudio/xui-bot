@@ -1,6 +1,5 @@
 """Мастер создания клиента: имя → инбаунд → трафик → срок → отсчёт → устройства → готово."""
 import html
-import re
 import secrets
 import string
 import time
@@ -16,13 +15,12 @@ from aiogram.types import InlineKeyboardButton as B
 from . import iplimit
 from . import keyboards as K
 from .config import Config
-from .handlers import client_links, edit
+from .handlers import NAME_RE, client_links, edit
 from .limits import DAY_MS, GB
 from .xui import XUI, as_obj
 
 router = Router()
 
-NAME_RE = re.compile(r"^[A-Za-z0-9_.-]{2,32}$")
 CANCEL = [B(text="❌ Отмена", callback_data="nc:cancel")]
 
 TRAFFIC = [10, 30, 50, 100, 200, 500]
